@@ -1,147 +1,110 @@
-# GNN + RL 个性化推荐系统
+# MovieLens 电影推荐 · LightGCN 召回与策略重排
 
 [![CI](https://github.com/fangyunok/gnn-rl-recommender-system/actions/workflows/ci.yml/badge.svg)](https://github.com/fangyunok/gnn-rl-recommender-system/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
-![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C?logo=pytorch&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-009688?logo=fastapi&logoColor=white)
-![Docker](https://img.shields.io/badge/Image-ghcr.io-2496ED?logo=docker&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-green.svg)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**召回 → 重排 → 服务** 一体化的端到端个性化推荐系统：**LightGCN** 学习用户—物品二部图表示完成候选召回，**Policy Gradient** 策略在相关性与多样性之间做重排，FastAPI、Docker 与 GitHub Actions 串起可复现的训练—评测—服务闭环。
+**给同一批候选电影重新排序，能让推荐列表更多样，同时保留下一部电影的命中率吗？**
 
-> 生产镜像：`ghcr.io/fangyunok/gnn-rl-recommender-system:latest`
+在 MovieLens-1M 的 6,040 名用户上，LightGCN 先召回 100 部候选电影，策略网络再挑出前 10 部。三个随机种子的平均 Diversity@10 从 **0.5496 升到 0.6034**，Recall@10 从 0.0461 变为 0.0462。重排最明显的收益是列表里不同类型的电影搭配得更多。
 
----
+[三种子结果 JSON](results/experiment_005_multiseed.json) · [实验报告](docs/EXPERIMENT_005_MULTISEED.md) · [策略网络](src/gnn_rl_recommender/reranker.py) · [API 源码](src/gnn_rl_recommender/app.py)
 
-## 关键结果
+## 先试一次推荐
 
-在 MovieLens-1M（6,040 名用户、约 100 万条评分）按用户时间顺序 leave-two-out 切分下，三随机种子的全量评估结果：
+仓库自带 [MovieLens 推理包](artifacts/serving_bundle.pt)，包含预计算向量、策略参数、ID 映射和训练期交互记录。体验接口无需重新训练或下载原始评分文件。
 
-| 问题 | 结论 | 证据 |
-|---|---|---|
-| 图协同过滤能否超越热门推荐 | Recall@10 由 `0.0351` 提升至 `0.0462`，NDCG@10 由 `0.0173` 提升至 `0.0233` | MovieLens-1M 全量用户、seed 7/42/2026 |
-| 图传播是否带来增益 | 相对同预算 BPR-MF，Recall@10 提升约 64.0%、NDCG@10 提升约 79.6% | LightGCN 层数 0 vs 2 消融 |
-| RL 重排是否只牺牲相关性换多样性 | Diversity@10 由 `0.5496` 提升至 `0.6034`，Recall/NDCG 基本持平 | 相同候选集上的策略对照 |
-| 结果是否稳定 | 三次独立运行均报告 mean±std，并保留全部种子产物 | [实验 005](docs/EXPERIMENT_005_MULTISEED.md) |
-| 能否一键运行 | 内置真实模型 serving bundle、FastAPI 接口、Docker 镜像与 CI | [部署手册](docs/DEPLOYMENT.md) |
-
-## 系统架构
-
-```text
-隐式反馈 ──▶ 用户-物品二部图 ──▶ LightGCN / BPR ──▶ Top-K 候选
-                                                      │
-用户状态 + 候选相关性 + 新颖性 ─────────────────────▶ RL Policy ──▶ 推荐列表 ──▶ REST API
+```bash
+git clone https://github.com/fangyunok/gnn-rl-recommender-system.git
+cd gnn-rl-recommender-system
+docker compose up --build -d
+curl http://127.0.0.1:8000/health
+curl "http://127.0.0.1:8000/v1/recommendations/3?limit=5"
 ```
 
-离线链路与在线链路的分层设计见 [架构说明](docs/ARCHITECTURE.md)。
+服务就绪后，检查 [健康状态](http://127.0.0.1:8000/health) 的 `dataset` 为 `movielens-1m`、`artifact_loaded` 为 `true`。在 [API 文档](http://127.0.0.1:8000/docs) 中更换用户 ID 或返回数量（1–50）。
 
-## 核心能力
+[用户 3 的推荐接口](http://127.0.0.1:8000/v1/recommendations/3?limit=5)会返回 5 条记录。`item_id` 使用 MovieLens 原始电影 ID，`category` 是编码后的首个类型，`score` 是相关性与策略分数的加权和。这个分数用于同一请求内排序，不能直接当作点击概率。未知用户会返回 HTTP 404。
 
-- **图召回**：LightGCN 多层消息传播 + BPR pairwise ranking loss，两层传播、32 维 embedding。
-- **困难负采样**：按物品流行度 `0.75` 次幂构造候选池，用当前模型分数挑选最难负样本。
-- **策略重排**：REINFORCE 重排策略，将相关性与类目新颖性组成长期奖励，按 Pareto trade-off 选择权重。
-- **严格防泄漏**：按用户时间顺序 leave-two-out，训练图 / 策略奖励 / 最终测试三者隔离。
-- **四类评测指标**：Recall@K、NDCG@K、Catalog Coverage、Intra-list Diversity。
-- **在线服务**：`GET /health` 与 `GET /v1/recommendations/{user_id}`，启动阶段一次性传播并缓存 embedding。
-- **双数据集模式**：`synthetic` 轻量冒烟模式与 `movielens` 真实权重模式一键切换。
-- **工程闭环**：pytest 自动化测试、Ruff 静态检查、Docker Compose 与 GitHub Actions。
+## 分开看召回和重排
 
-## 快速开始
+三次独立训练使用随机种子 `7`、`42`、`2026`。下表报告均值 ± 样本标准差，策略分数权重为 0.2。
+
+| 方法 | Recall@10 | NDCG@10 | Coverage@10 | Diversity@10 |
+|---|---:|---:|---:|---:|
+| 热门推荐 | 0.035099 ± 0 | 0.017322 ± 0 | 0.053157 ± 0 | 0.590430 ± 0 |
+| LightGCN + 困难负采样 | 0.046082 ± 0.001755 | 0.023175 ± 0.001053 | **0.337291** ± 0.015226 | 0.549648 ± 0.010757 |
+| 同一召回 + 策略重排 | 0.046247 ± 0.002413 | 0.023318 ± 0.001141 | 0.336391 ± 0.016019 | **0.603379** ± 0.014963 |
+
+- **召回**带来大部分命中率增益。相对热门推荐，最终方案的平均 Recall@10 高约 31.8%，NDCG@10 高约 34.6%。
+- **重排**相对同一 LightGCN 召回的平均 Diversity@10 高约 9.8%，目录覆盖率略降。Recall@10 的均值差只有 0.000165，小于两组各自的种子间标准差。三次运行不足以据此断言重排提升了命中率。
+
+[数据切分](src/gnn_rl_recommender/movielens.py)把每次评分视为一次交互，不区分打分高低。按用户时间顺序，最后一次交互作为测试目标，倒数第二次用于策略奖励，更早的记录用于建图。每名用户只有一个测试目标，所以 Recall@10 等于该目标进入前十的用户比例。
+
+[指标实现](src/gnn_rl_recommender/metrics.py)用 NDCG 衡量命中位置，用 Coverage 衡量所有推荐覆盖的电影占比。Diversity 统计每张列表中首个类型不同的电影对占比，10 部电影共有 45 对。这个指标忽略了电影的其他类型标签，离线结果也无法直接推断用户满意度。
+
+## 从训练到服务
+
+1. [图召回](src/gnn_rl_recommender/lightgcn.py)在用户与电影的二部图上做两层传播，用 BPR 损失训练 32 维向量。[困难负采样](src/gnn_rl_recommender/sampling.py)按流行度的 0.75 次幂抽样，在候选池中挑选当前模型打分高的未交互电影。
+2. [策略训练与权重扫描](scripts/experiment_movielens.py)排除训练期看过的电影，在前 100 个候选中用 REINFORCE 学习排序。奖励由验证目标命中和类目新颖性组成，后者权重为 0.15。同类电影越多，新颖性越低。
+3. [MovieLens 推理](src/gnn_rl_recommender/movielens_service.py)分别标准化相关性与策略分数，按 `相关性 + 0.2 × 策略分数` 排序。服务优先读取 `serving_bundle.pt`，否则从 checkpoint 和原始数据构建向量。详见[架构说明](docs/ARCHITECTURE.md)。
+
+## 本地开发与复现实验
+
+在仓库根目录使用 Python 3.10+。下面的示例使用 PowerShell。若已经启动 Docker 服务，先运行 `docker compose down` 释放端口。
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
-
-pytest -q                          # 运行自动化测试
-python scripts\train.py --epochs 5 # 合成数据快速训练
-uvicorn gnn_rl_recommender.app:app --reload
+python -m pytest -q
+$env:DATASET = "movielens"
+python -m uvicorn gnn_rl_recommender.app:app --host 127.0.0.1 --port 8000
 ```
 
-打开 `http://127.0.0.1:8000/docs`，或直接请求：
+直接运行 Python 服务时，未设置 `DATASET` 会使用合成数据。[Docker Compose](docker-compose.yml) 默认选择 MovieLens。若只想验证合成数据的训练流程，可单独运行 `python scripts/train.py --epochs 5`。
+
+### 复跑三个随机种子
+
+从 GroupLens 下载 MovieLens-1M 后，按[实验 005](docs/EXPERIMENT_005_MULTISEED.md)设置训练轮数、负采样和评测用户数。每轮策略训练人数沿用[实验 004 的配置](results/experiment_004_hard_negative.json)。默认脚本只评测 1,000 名用户并使用均匀负采样，以下命令显式覆盖这些选项。
 
 ```powershell
-Invoke-RestMethod 'http://127.0.0.1:8000/v1/recommendations/3?limit=5'
-```
-
-Docker 默认加载内置真实模型 bundle，无需下载原始数据即可启动：
-
-```bash
-docker compose up --build -d
-curl "http://127.0.0.1:8000/v1/recommendations/3?limit=5"
-```
-
-## 实验结果
-
-### 三随机种子结果（实验 005，6,040 名用户）
-
-| 方法 | Recall@10（mean±std） | NDCG@10（mean±std） | Coverage@10 | Diversity@10 |
-|---|---:|---:|---:|---:|
-| Popularity | 0.035099±0 | 0.017322±0 | 0.053157±0 | 0.590430±0 |
-| Hard-negative LightGCN | 0.046082±0.001755 | 0.023175±0.001053 | 0.337291±0.015226 | 0.549648±0.010757 |
-| LightGCN + Policy（权重 0.2） | **0.046247±0.002413** | **0.023318±0.001141** | **0.336391±0.016019** | **0.603379±0.014963** |
-
-相对 Popularity，最终模型平均 Recall@10 提升约 31.8%、平均 NDCG@10 提升约 34.6%。
-
-### 实验演进
-
-| 实验 | 主题 | 报告 |
-|---|---|---|
-| 001 | LightGCN + Policy 端到端闭环与权重扫描 | [报告](docs/EXPERIMENT_001_MOVIELENS.md) |
-| 002 | 增量训练与 Popularity 对照 | [报告](docs/EXPERIMENT_002_EXTENDED_TRAINING.md) |
-| 003 | BPR-MF 消融：图传播的贡献 | [报告](docs/EXPERIMENT_003_BPR_MF_ABLATION.md) |
-| 004 | Hard Negative Mining 带来的提升 | [报告](docs/EXPERIMENT_004_HARD_NEGATIVE.md) |
-| 005 | 三随机种子稳定性 | [报告](docs/EXPERIMENT_005_MULTISEED.md) |
-
-原始机器可读指标见 `results/*.json`。
-
-## MovieLens-1M 真实数据实验
-
-```powershell
-python scripts\download_movielens.py
-python scripts\experiment_movielens.py --gnn-epochs 10 --rl-epochs 3 --eval-users 1000
-```
-
-数据按每位用户的时间戳排序：倒数第二次交互用于训练策略，最后一次交互仅用于测试。输出写入 `artifacts/movielens_metrics.json`。
-
-## API 示例
-
-`GET /v1/recommendations/3?limit=5`
-
-```json
-{
-  "user_id": 3,
-  "items": [{"item_id": 27, "score": 0.42, "category": 3,
-    "reason": "LightGCN相关性召回 + 强化学习策略重排"}],
-  "model_version": "lightgcn-policy-v1"
+python scripts/download_movielens.py
+foreach ($seed in 7, 42, 2026) {
+    python scripts/experiment_movielens.py `
+        --seed $seed --gnn-epochs 20 --samples-per-epoch 100000 `
+        --negative-sampling hard --hard-pool 5 --rl-epochs 3 --rl-users 2000 `
+        --eval-users 6040 --candidate-k 100 --top-k 10 --policy-weights 0.2 `
+        --output-dir "artifacts/seed-$seed"
+    if ($LASTEXITCODE -ne 0) { throw "Training failed for seed $seed" }
 }
+python scripts/aggregate_multiseed.py `
+    artifacts/seed-7/movielens_metrics.json `
+    artifacts/seed-42/movielens_metrics.json `
+    artifacts/seed-2026/movielens_metrics.json `
+    --policy-weight 0.2 --output artifacts/multiseed.json
 ```
 
-## 项目结构
+各次运行分别保存 `movielens_metrics.json` 和 `movielens_model.pt`。将 `artifacts/multiseed.json` 与[仓库汇总](results/experiment_005_multiseed.json)对照。汇总文件保留了原实验的本地路径，仓库未包含所有逐种子模型和明细。若想用新模型提供服务，请将 `MODEL_DIR` 指向对应种子目录，或使用[导出脚本](scripts/export_serving_bundle.py)在该目录生成推理包。
 
-```text
-src/gnn_rl_recommender/  # 数据、LightGCN、策略重排与 API
-scripts/                 # 训练、下载、导出与实验入口
-tests/                   # 12 个自动化测试（API / 模型 / 指标 / 采样 / 聚合）
-artifacts/               # 本地模型与 serving bundle
-docs/                    # 架构、部署、实验报告与面试指南
-.github/workflows/       # CI 静态检查、测试与 Docker 构建验证
-```
+## 实验与部署索引
 
-## 部署与 CI
+| 实验 | 对照设计 | 报告与数据 |
+|---|---|---|
+| 001 | LightGCN 召回与策略权重扫描 | [报告](docs/EXPERIMENT_001_MOVIELENS.md) · [结果](results/experiment_001_movielens.json) |
+| 002 | 增量训练与热门推荐 | [报告](docs/EXPERIMENT_002_EXTENDED_TRAINING.md) · [结果](results/experiment_002_extended_training.json) |
+| 003 | 同等训练轮数下对比 BPR-MF 与两层 LightGCN，后者的 Recall@10 高约 64% | [报告](docs/EXPERIMENT_003_BPR_MF_ABLATION.md) · [结果](results/experiment_003_bpr_mf_ablation.json) |
+| 004 | 困难负采样与策略重排 | [报告](docs/EXPERIMENT_004_HARD_NEGATIVE.md) · [结果](results/experiment_004_hard_negative.json) |
+| 005 | 三个随机种子的均值与波动 | [报告](docs/EXPERIMENT_005_MULTISEED.md) · [结果](results/experiment_005_multiseed.json) |
 
-- 本地、Docker 与云服务器三种部署方式见 [部署手册](docs/DEPLOYMENT.md)。
-- GitHub Actions 在每次 push 与 PR 时运行静态检查、单元测试，并构建 Docker 镜像做真实模型冒烟验证，确保仓库始终处于可部署状态。
-- 生产镜像固定使用 CPU-only PyTorch，GPU 训练环境与 CPU 推理镜像分离。
+[部署手册](docs/DEPLOYMENT.md)涵盖本地、Docker 与云服务器。 [GitHub Actions](.github/workflows/ci.yml) 运行 Ruff、pytest 和 MovieLens 容器健康检查。推送到主分支时，工作流还会发布 CPU 推理镜像 `ghcr.io/fangyunok/gnn-rl-recommender-system:latest`。
 
-## Roadmap
+## 后续方向
 
-- **规模化召回**：将 item embedding 写入 ANN 向量索引，支撑百万级物品的低延迟召回。
-- **模型热更新**：以版本化双缓冲方式加载新权重，实现无中断的模型发布。
-- **在线实验体系**：接入 A/B 实验与漂移监控，用真实曝光/反馈数据校准离线策略奖励。
-- **多样性指标升级**：以多标签 Jaccard 距离替代主类型不相等衡量。
-- **超参自动化**：对 hard pool、流行度指数与策略权重进行系统化网格搜索。
+- 用多标签 Jaccard 距离改进多样性评估，探索困难负样本池、流行度指数和策略权重的组合。
+- 对照 ANN 检索和精确召回的延迟与命中率，为权重切换增加双缓冲。
+- 用线上 A/B 实验和漂移监控检验离线奖励与实际反馈的一致性。
 
 ## License
 
-MIT
+[MIT](LICENSE)
